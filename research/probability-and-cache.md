@@ -10,7 +10,7 @@ p_i = p(next token | B + T[:i]),  i = 0,...,k
 
 Rows 0 through k-1 verify draft tokens; row k is the bonus distribution after every draft token is accepted. A zero-length proposal block returns the ordinary next-token distribution and is used by the cached draft backend.
 
-The actual HF backend supports one unpadded request, eager attention, GPT-2 learned absolute positions or Llama standard RoPE (including grouped-query attention), and `transformers.cache_utils.DynamicCache`. It is tested with Transformers 4.57.1 and CPU PyTorch 2.6. Optional dependency metadata requires Transformers >=4.57.1,<5. Static, sliding-window, offloaded/quantized caches, scaled/dynamic RoPE, encoder-decoder models, and other model families are rejected or unsupported. The serial reference remains independent of this restricted cache path.
+The actual HF backend supports one unpadded request, eager attention, GPT-2 learned absolute positions or Llama standard RoPE (including grouped-query attention), and `transformers.cache_utils.DynamicCache`. It is tested with Transformers 4.57.1 and 5.27.1. Optional dependency metadata requires Transformers >=4.57.1,<6. Checkpoints load as float32 on both versions. Static, sliding-window, offloaded/quantized caches, scaled/dynamic RoPE, encoder-decoder models, and other model families are rejected or unsupported. The serial reference remains independent of this restricted cache path.
 
 ## Why one target forward supplies all rows
 
@@ -20,7 +20,7 @@ Let the physical cache contain tokens `C`. Let `l=LCP(C,B)` be their shared pref
 c = min(l, m - 1)
 ```
 
-Crop the cache to c positions, leaving at least the final committed token pending. One forward consumes:
+Crop the cache to c positions, leaving at least the final committed token pending. The crop passes `c - len(C)`, a negative count of tokens to remove, because Transformers 5 rejects a positive length to keep. Every layer must then hold exactly c positions; otherwise the cache and ledger reset and the call fails. One forward consumes:
 
 ```text
 input = B[c:] + T

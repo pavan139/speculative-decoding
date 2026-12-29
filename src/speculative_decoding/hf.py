@@ -2,8 +2,25 @@
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 from dataclasses import asdict, dataclass
+
+
+def has_standard_rope(config) -> bool:
+    """Accept only default RoPE; Transformers 4 names it rope_scaling, 5 rope_parameters.
+
+    Transformers 5 fills rope_parameters for every Llama checkpoint, so its
+    presence alone says nothing. Any field besides the type and base is refused.
+    """
+    for name in ("rope_scaling", "rope_parameters"):
+        settings = getattr(config, name, None)
+        if settings and (
+            settings.get("rope_type", settings.get("type")) not in {None, "default"}
+            or set(settings) - {"rope_type", "type", "rope_theta"}
+        ):
+            return False
+    return True
 
 
 @dataclass
@@ -45,7 +62,10 @@ class LocalHFModel:
         self.tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True, trust_remote_code=False)
         options = {"attn_implementation": attention_implementation} if attention_implementation else {}
         self.model = (
-            AutoModelForCausalLM.from_pretrained(checkpoint, local_files_only=True, trust_remote_code=False, **options)
+            # Transformers 4 loads float32 by default and Transformers 5 loads the saved dtype.
+            AutoModelForCausalLM.from_pretrained(
+                checkpoint, local_files_only=True, trust_remote_code=False, dtype=torch.float32, **options
+            )
             .to(device)
             .eval()
         )
@@ -97,12 +117,15 @@ class CachedHFModel(LocalHFModel):
         if (
             self.model.config.model_type not in {"gpt2", "llama"}
             or getattr(self.model.config, "sliding_window", None)
-            or getattr(self.model.config, "rope_scaling", None)
+            or not has_standard_rope(self.model.config)
             or getattr(self.model, "is_quantized", False)
         ):
             raise ValueError(
                 "cached backend supports standard unquantized GPT-2/Llama without sliding windows or RoPE scaling"
             )
+        # Transformers 5 renamed the forward argument and output field to "cache".
+        parameters = inspect.signature(self.model.forward).parameters
+        self.cache_name = "cache" if "cache" in parameters else "past_key_values"
         self.cache = None
         self.cache_tokens: list[int] = []
         self.committed_tokens: list[int] = []
@@ -130,10 +153,15 @@ class CachedHFModel(LocalHFModel):
         else:
             from transformers.cache_utils import DynamicCache
 
-            if isinstance(self.cache, DynamicCache):
-                self.cache.crop(length)
-            else:
+            if not isinstance(self.cache, DynamicCache):
                 raise TypeError("cached decoding supports transformers DynamicCache only")
+            # A negative count removes that many tokens on Transformers 4 and 5.
+            # A positive length to keep is rejected by Transformers 5.
+            self.cache.crop(length - len(self.cache_tokens))
+            lengths = {self.cache.get_seq_length(layer) for layer in range(self.model.config.num_hidden_layers)}
+            if lengths != {length}:
+                self.reset_cache()
+                raise ValueError("physical KV-cache length disagrees with token ledger after crop")
         self.cache_tokens = self.cache_tokens[:length]
         self.stats.cache_crops += 1
 
@@ -173,24 +201,24 @@ class CachedHFModel(LocalHFModel):
                 # Avoid materializing unused prefix-position vocabulary logits.
                 output = self.model(
                     input_ids=inputs,
-                    past_key_values=self.cache,
                     attention_mask=mask,
                     position_ids=positions.unsqueeze(0),
-                    cache_position=positions,
                     use_cache=True,
                     return_dict=True,
                     logits_to_keep=len(proposals) + 1,
+                    **{self.cache_name: self.cache},
                 )
+                cache = getattr(output, self.cache_name)
                 from transformers.cache_utils import DynamicCache
 
-                if not isinstance(output.past_key_values, DynamicCache):
+                if not isinstance(cache, DynamicCache):
                     raise TypeError("model did not return the supported transformers DynamicCache")
-                if output.past_key_values.get_seq_length() != len(prefix) + len(proposals):
+                if cache.get_seq_length() != len(prefix) + len(proposals):
                     raise ValueError("physical KV-cache length disagrees with token ledger")
                 if output.logits.shape[1] != len(proposals) + 1:
                     raise ValueError("model did not return the requested block logit rows")
                 probabilities = self.torch.softmax(output.logits[0].float(), dim=-1).cpu().tolist()
-            self.cache = output.past_key_values
+            self.cache = cache
             self.cache_tokens = list(prefix) + list(proposals)
         except Exception:
             # DynamicCache mutates in-place inside forward; its previous object

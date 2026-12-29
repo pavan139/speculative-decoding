@@ -20,7 +20,7 @@ MUTATIONS = [
     (
         "disable-kv-cache-rollback",
         "src/speculative_decoding/hf.py",
-        "self.cache.crop(length)",
+        "self.cache.crop(length - len(self.cache_tokens))",
         "None",
         "test_optional_cached_hf.py",
     ),

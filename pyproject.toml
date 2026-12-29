@@ -12,7 +12,7 @@ license = "MIT"
 dependencies = []
 
 [project.optional-dependencies]
-hf = ["torch>=2.3,<3", "transformers>=4.57.1,<5"]
+hf = ["torch>=2.3,<3", "transformers>=4.57.1,<6"]
 
 [project.scripts]
 speculative-decoding = "speculative_decoding.__main__:main"
