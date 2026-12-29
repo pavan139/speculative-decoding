@@ -38,7 +38,7 @@ flowchart LR
     O --> E
 ```
 
-The cached implementation supports unpadded batch-one GPT-2 and standard-RoPE Llama with DynamicCache, eager attention, and unquantized weights. It keeps only the final `k+1` logit rows that verification needs. A rejected branch crops both cache state and its token ledger; a forward failure resets them before reuse. It does not support sliding or static caches, nonstandard RoPE, quantization, or multi-request batching.
+The cached implementation supports unpadded batch-one GPT-2 and standard-RoPE Llama with DynamicCache, eager attention, and unquantized weights. It keeps only the final `k+1` logit rows that verification needs. A rejected branch crops both cache state and its token ledger; a forward failure resets them before reuse. The `hf` extra accepts Transformers from 4.57.1 up to, but not including, 6. The tests pass on 4.57.1 and 5.27.1; other versions in that range have not been run. Weights load as float32 on both. The engine does not support sliding or static caches, nonstandard RoPE, quantization, or multi-request batching.
 
 ## CPU timing
 

@@ -4,17 +4,18 @@ import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from speculative_decoding.block import speculative_sample_block
-from speculative_decoding.hf import CachedHFModel, LocalHFModel
+from speculative_decoding.hf import CachedHFModel, LocalHFModel, has_standard_rope
 from speculative_decoding.hf_benchmark import FullPrefixView, benchmark_local
 from speculative_decoding.sampling import speculative_sample
 
 AVAILABLE = all(importlib.util.find_spec(name) is not None for name in ("torch", "transformers", "tokenizers"))
 
 
-def write_checkpoint(path: Path, *, kind="gpt2", seed=11):
+def write_checkpoint(path: Path, *, kind="gpt2", seed=11, dtype=None, **llama_options):
     import torch
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
@@ -46,9 +47,28 @@ def write_checkpoint(path: Path, *, kind="gpt2", seed=11):
                 num_key_value_heads=1,
                 bos_token_id=0,
                 eos_token_id=1,
+                **llama_options,
             )
         )
-    model.save_pretrained(path)
+    model.to(dtype or torch.float32).save_pretrained(path)
+
+
+class RopeGuardTests(unittest.TestCase):
+    def test_only_default_rope_is_standard_under_either_config_name(self):
+        standard = {"rope_type": "default", "rope_theta": 10000.0}
+        for name in ("rope_scaling", "rope_parameters"):
+            for settings in (None, {}, standard):
+                with self.subTest(name=name, settings=settings):
+                    self.assertTrue(has_standard_rope(SimpleNamespace(**{name: settings})))
+            for settings in (
+                {"rope_type": "linear", "factor": 2.0},
+                {"type": "dynamic", "factor": 2.0},
+                {**standard, "partial_rotary_factor": 0.5},
+                {"full_attention": standard},
+            ):
+                with self.subTest(name=name, settings=settings):
+                    self.assertFalse(has_standard_rope(SimpleNamespace(**{name: settings})))
+        self.assertTrue(has_standard_rope(SimpleNamespace()))
 
 
 @unittest.skipUnless(AVAILABLE, "optional torch/transformers/tokenizers are absent")
@@ -101,6 +121,50 @@ class CachedHFTests(unittest.TestCase):
                 self.assertEqual(cached.committed_tokens, committed)
                 self.assertLessEqual(len(cached.cache_tokens), len(committed) - 1)
                 self.assertEqual(cached.cache.get_seq_length() if cached.cache else 0, len(cached.cache_tokens))
+
+    def test_crop_keeps_the_same_key_values_as_a_fresh_prefill(self):
+        import torch
+
+        for kind in ("gpt2", "llama"):
+            for keep in range(1, 6):
+                with self.subTest(kind=kind, keep=keep):
+                    cached = CachedHFModel(str(self.root / kind))
+                    cached.block_distributions([0, 3, 4], [5, 6, 7])
+                    before = [(layer.keys.clone(), layer.values.clone()) for layer in cached.cache.layers]
+                    self.assertEqual(before[0][0].shape[-2], 6)
+                    cached.commit([0, 3, 4, 5, 6, 7][:keep] + [10])
+                    self.assertEqual(cached.cache_tokens, [0, 3, 4, 5, 6, 7][:keep])
+                    self.assertEqual(len(cached.cache.layers), 2)
+                    for layer, (keys, values) in zip(cached.cache.layers, before, strict=True):
+                        torch.testing.assert_close(layer.keys, keys[..., :keep, :], rtol=0, atol=0)
+                        torch.testing.assert_close(layer.values, values[..., :keep, :], rtol=0, atol=0)
+
+    def test_crop_that_leaves_the_wrong_length_resets_and_raises(self):
+        from transformers.cache_utils import DynamicCache
+
+        cached = CachedHFModel(str(self.root / "gpt2"))
+        cached.block_distributions([0, 3], [4, 5])
+        with patch.object(DynamicCache, "crop", lambda *_: None):
+            with self.assertRaisesRegex(ValueError, "after crop"):
+                cached.commit([0, 3, 10])
+        self.assertIsNone(cached.cache)
+        self.assertEqual(cached.cache_tokens, [])
+        self.assertEqual(cached.committed_tokens, [])
+
+    def test_standard_rope_is_accepted_and_scaled_rope_is_refused(self):
+        CachedHFModel(str(self.root / "llama"))
+        scaled = self.root / "scaled"
+        write_checkpoint(scaled, kind="llama", rope_scaling={"rope_type": "linear", "factor": 2.0})
+        with self.assertRaisesRegex(ValueError, "RoPE scaling"):
+            CachedHFModel(str(scaled))
+
+    def test_half_precision_checkpoint_still_runs_in_float32(self):
+        import torch
+
+        half = self.root / "half"
+        write_checkpoint(half, dtype=torch.float16)
+        for backend in (LocalHFModel, CachedHFModel):
+            self.assertEqual({p.dtype for p in backend(str(half)).model.parameters()}, {torch.float32})
 
     def test_seeded_serial_cached_and_block_sequences_match(self):
         for kind in ("gpt2", "llama"):

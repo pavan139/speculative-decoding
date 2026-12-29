@@ -47,6 +47,15 @@ The final suite passes **40 tests**, including actual randomly initialized local
 
 An independent read-only review additionally checked 5,400 random toy trajectories exactly and GPT-2/Llama full-distribution parity to maximum absolute error 1.49e-8. Floating-point tolerance, rather than bitwise parity across arbitrary kernels/hardware, is the actual-model distribution contract.
 
+A December 2026 rerun on PyTorch 2.16.0 (CPU inference) passed **45 tests** on Transformers 4.57.1 and on 5.27.1. The timing fixture produced the same tokens and the same forward, crop, and input-token counters on both versions as the stored report. Four library changes needed code:
+
+| Change in Transformers 5 | Handling |
+| --- | --- |
+| `DynamicCache.crop` accepts only a negative count of tokens to remove | Pass that count on both versions, then check the length of every layer |
+| Every Llama config reports its RoPE settings, including standard ones | Read the settings; accept default RoPE and refuse anything else |
+| Weights load in the saved dtype instead of float32 | Request float32 |
+| `past_key_values` is renamed to `cache`, with the old name due for removal in 5.40 | Use the name that the loaded model accepts |
+
 Three targeted new regressions are checked by `python bench/probe_cache_rules.py`: shifting conditional row indices, disabling KV crop, and omitting the bonus logit row. Each was killed by the selected tests. [cache-mutation-results.json](cache-mutation-results.json) retains failure evidence. These spot checks supplement the earlier sampler mutation tests; they are not an exhaustive mutation score.
 
 Ruff checks/formatting, existing demo/evaluate/joint CLIs, and the CPU benchmark were executed. Optional model tests explicitly skip without the HF dependencies. No weights were downloaded, no paid inference was used, and no training was run.
